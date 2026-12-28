@@ -11,6 +11,7 @@ Lock on asynchronous code
 * Execution time limit supported
 * Pending task limit supported
 * Domain reentrant supported
+* AsyncLocalStorage context preserved on supported Node.js versions
 
 ## Disclaimer
 
@@ -260,15 +261,34 @@ not retain all previously executed workers. Regression tests in
 `test/domain-handover.js` cover nested releases, error attribution and domain
 transitions; `test/queue-stack.js` checks 30,000 handovers with `maxPending: 1`.
 
-Apart from the domain handling above, queued workers start in the asynchronous
-context active when the previous holder completes, which can differ from the caller's context.
-If you rely on `AsyncLocalStorage` for request tracing or log redaction, a
-temporary workaround is to wrap the worker with `AsyncResource.bind(fn)` from
-`async_hooks` in the caller's context, before passing it to `acquire` (and wrap
-any completion callback `cb` with `AsyncResource.bind(cb)` as well if it reads
-from `AsyncLocalStorage`). Preserve
-the original `fn.length` in any wrapper: exactly one parameter selects a
-callback-style worker; other arities select a value- or promise-returning worker.
+## Asynchronous context
+
+On Node.js 20.16+, 22.3+ and later supported releases, queued workers and completion
+callbacks run in the `AsyncLocalStorage` context of their `acquire()` call. This
+includes batches, empty batches and error callbacks, even when another context
+calls the worker's `done()`. A caller with no store does not inherit the releasing
+holder's store. Previously, queue handover could expose another request's context
+to tracing, tenant selection or log redaction.
+
+Context preservation is enabled by default. Use
+`new AsyncLock({ preserveAsyncContext: false })` to retain the previous behavior
+or avoid context capture overhead. This is a constructor option. Availability is
+detected through `process.getBuiltinModule('async_hooks')`; older Node.js versions
+and browsers keep their existing behavior without loading Node polyfills. On
+those environments, applications needing context propagation must bind their own
+workers and callbacks. Exactly one worker parameter still selects callback mode.
+
+Promise resolution and rejection also run in the submitting context. Native
+Promise handlers retain the context where `.then()` was registered; custom
+promise libraries control their own handler scheduling and context propagation.
+Context capture does not clone store objects or cancel work after a timeout.
+
+Immediate workers run directly. A completion resource is captured even for a free
+lock because `done()` may be called from another context; queued workers use a
+separate resource so `enterWith()` inside a worker cannot change its callback's
+captured context. Resources are explicitly destroyed after their last use,
+including cancellation and throwing callbacks. `test/async-context.js` covers
+these paths alongside the domain, batch and bounded queue regressions above.
 
 ## Recognising lock errors
 

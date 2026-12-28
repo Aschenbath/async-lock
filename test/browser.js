@@ -9,6 +9,46 @@ var source = fs.readFileSync(path.join(__dirname, '../lib/index.js'), 'utf8');
 
 describe('Browser script', function () {
 	[
+		{ description: 'no process' },
+		{ description: 'null process', process: null },
+		{ description: 'a browser process shim', process: {} },
+		{ description: 'a non-function getBuiltinModule', process: { getBuiltinModule: true } },
+		{ description: 'an unavailable builtin', process: { getBuiltinModule: function () {} } },
+		{ description: 'a builtin without AsyncResource', process: { getBuiltinModule: function () { return {}; } } }
+	].forEach(function (environment) {
+		[false, true].forEach(function (commonJS) {
+			it('falls back with ' + environment.description + ' (CommonJS: ' + commonJS + ')', function () {
+				var context = vm.createContext({
+					process: environment.process,
+					module: commonJS ? { exports: {} } : undefined,
+					setTimeout: setTimeout,
+					clearTimeout: clearTimeout,
+					require: function (name) { throw new Error('Unexpected module resolution: ' + name); }
+				});
+				vm.runInContext(source, context);
+				var Lock = commonJS ? context.module.exports : context.AsyncLock;
+				var lock = new Lock();
+				var release;
+				var seen = [];
+				lock.acquire('key', function (done) { release = done; }, function (err) { assert.ifError(err); });
+				lock.acquire(['outer', 'key'], function (done) { seen.push(1); done(null, 42); }, function (err, value) {
+					assert.ifError(err);
+					seen.push(value);
+				});
+				release();
+				assert.deepStrictEqual(seen, [1, 42]);
+				assert.strictEqual(lock.isBusy(), false);
+				return lock.acquire([], function () { return 43; }).then(function (value) { assert.strictEqual(value, 43); });
+			});
+		});
+	});
+
+	it('has no static builtin imports or requires for browser bundlers to resolve', function () {
+		assert.strictEqual(/\brequire\s*\(/.test(source), false);
+		assert.strictEqual(/\bimport\s*[('\"]/.test(source), false);
+	});
+
+	[
 		{ description: 'native errors' },
 		{ description: 'native errors without captureStackTrace', noCapture: true },
 		{ description: 'ES5 errors without setPrototypeOf', noSetPrototype: true },
@@ -131,6 +171,7 @@ describe('Browser script', function () {
 
 	it('retains CommonJS error constructor identities', function () {
 		var AsyncLock = require('../');
+		assert.strictEqual(AsyncLock, require('../lib'));
 		var errors = require('../lib/errors');
 		Object.keys(errors).forEach(function (name) {
 			assert.strictEqual(AsyncLock[name], errors[name]);
