@@ -583,21 +583,20 @@ describe('Async context preservation', function () {
 			assert.strictEqual(lock.isBusy(), false);
 		});
 
-		it('restores domains after an externally triggered completion callback throws: ' + JSON.stringify(keys), function () {
+		it('keeps caller domain untouched and restores ALS when an externally triggered completion callback throws: ' + JSON.stringify(keys), function () {
 			var lock = new AsyncLock({ domainReentrant: true });
 			var outer = domain.create();
 			var caller = domain.create();
-			var nested = domain.create();
 			var finish;
 			var seen;
+			var callbackDomain;
 			var expected = new Error('callback listener');
 			inDomain(caller, function () {
 				storage.run('caller', function () {
 					lock.acquire(keys, function (done) { finish = done; }, function () {
 						seen = storage.getStore();
-						var emitter = inDomain(nested, function () { return new EventEmitter(); });
-						emitter.on('complete', function () { throw expected; });
-						emitter.emit('complete');
+						callbackDomain = process.domain;
+						throw expected;
 					});
 				});
 			});
@@ -610,6 +609,7 @@ describe('Async context preservation', function () {
 				});
 			});
 			assert.strictEqual(seen, 'caller');
+			assert.strictEqual(callbackDomain, outer);
 			assert.strictEqual(lock.isBusy(), false);
 		});
 	});
@@ -717,5 +717,181 @@ describe('Async context preservation', function () {
 		assert.strictEqual(lock.isBusy(), false);
 		assert.deepStrictEqual(lock._queuesToDrain, []);
 		assert.strictEqual(lock._drainDepth, 0);
+	});
+
+	it('does not switch process.domain when domainReentrant is false', function () {
+		var lock = new AsyncLock({ domainReentrant: false });
+		var submitter = domain.create();
+		var releaser = domain.create();
+		var release;
+		var cbSeen;
+		var queuedWorkerSeen;
+		var queuedCbSeen;
+
+		submitter.run(function () {
+			storage.run('holder', function () {
+				lock.acquire('key', function (done) {
+					release = done;
+				}, function (err) {
+					assert.ifError(err);
+					var emitter = new EventEmitter();
+					cbSeen = {
+						store: storage.getStore(),
+						isSubmitter: process.domain === submitter,
+						isReleaser: process.domain === releaser,
+						emitterIsReleaser: emitter.domain === releaser
+					};
+				});
+			});
+			storage.run('waiter', function () {
+				lock.acquire('key', function (done) {
+					queuedWorkerSeen = {
+						store: storage.getStore(),
+						isSubmitter: process.domain === submitter,
+						isReleaser: process.domain === releaser
+					};
+					done(null, 'ok');
+				}, function (err, ret) {
+					assert.ifError(err);
+					assert.strictEqual(ret, 'ok');
+					queuedCbSeen = {
+						store: storage.getStore(),
+						isSubmitter: process.domain === submitter,
+						isReleaser: process.domain === releaser
+					};
+				});
+			});
+		});
+
+		releaser.run(function () {
+			storage.run('releaser', function () {
+				release();
+			});
+		});
+
+		assert.deepStrictEqual(cbSeen, {
+			store: 'holder',
+			isSubmitter: false,
+			isReleaser: true,
+			emitterIsReleaser: true
+		});
+		assert.deepStrictEqual(queuedWorkerSeen, {
+			store: 'waiter',
+			isSubmitter: false,
+			isReleaser: true
+		});
+		assert.deepStrictEqual(queuedCbSeen, {
+			store: 'waiter',
+			isSubmitter: false,
+			isReleaser: true
+		});
+		assert.strictEqual(lock.isBusy(), false);
+	});
+
+	it('keeps completion callback domain untouched under domainReentrant true', function () {
+		var lock = new AsyncLock({ domainReentrant: true });
+		var submitter = domain.create();
+		var releaser = domain.create();
+		var release;
+		var cbSeen;
+		var queuedWorkerSeen;
+		var queuedCbSeen;
+
+		submitter.run(function () {
+			storage.run('holder', function () {
+				lock.acquire('key', function (done) {
+					release = done;
+				}, function (err) {
+					assert.ifError(err);
+					cbSeen = {
+						store: storage.getStore(),
+						isSubmitter: process.domain === submitter,
+						isReleaser: process.domain === releaser
+					};
+				});
+			});
+			storage.run('waiter', function () {
+				lock.acquire('key', function (done) {
+					queuedWorkerSeen = {
+						store: storage.getStore(),
+						isSubmitter: process.domain === submitter,
+						isReleaser: process.domain === releaser
+					};
+					done();
+				}, function (err) {
+					assert.ifError(err);
+					queuedCbSeen = {
+						store: storage.getStore(),
+						isSubmitter: process.domain === submitter,
+						isReleaser: process.domain === releaser
+					};
+				});
+			});
+		});
+
+		releaser.run(function () {
+			storage.run('releaser', function () {
+				release();
+			});
+		});
+
+		assert.deepStrictEqual(cbSeen, {
+			store: 'holder',
+			isSubmitter: false,
+			isReleaser: true
+		});
+		assert.deepStrictEqual(queuedWorkerSeen, {
+			store: 'waiter',
+			isSubmitter: true,
+			isReleaser: false
+		});
+		assert.deepStrictEqual(queuedCbSeen, {
+			store: 'waiter',
+			isSubmitter: true,
+			isReleaser: false
+		});
+		assert.strictEqual(lock.isBusy(), false);
+	});
+
+	it('destroys batch AsyncResource if a custom Promise constructor throws synchronously', function () {
+		var created = 0;
+		var destroyed = 0;
+		var ids = Object.create(null);
+		var hook = hooks.createHook({
+			init: function (id, type) {
+				if (type === 'AsyncLock') {
+					ids[id] = true;
+					created++;
+				}
+			},
+			destroy: function (id) {
+				if (ids[id]) destroyed++;
+			}
+		}).enable();
+
+		function ThrowingPromise() {
+			throw new Error('constructor failed');
+		}
+
+		try {
+			assert.throws(function () {
+				new AsyncLock({ Promise: ThrowingPromise }).acquire([], function () { return 1; });
+			}, /constructor failed/);
+			assert.throws(function () {
+				new AsyncLock({ Promise: ThrowingPromise }).acquire(['a', 'b'], function () { return 1; });
+			}, /constructor failed/);
+		} catch (err) {
+			hook.disable();
+			throw err;
+		}
+
+		return new Promise(function (resolve) {
+			setImmediate(function () {
+				hook.disable();
+				assert.strictEqual(created, 2);
+				assert.strictEqual(destroyed, 2);
+				resolve();
+			});
+		});
 	});
 });

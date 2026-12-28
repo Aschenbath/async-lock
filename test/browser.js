@@ -14,6 +14,7 @@ describe('Browser script', function () {
 		{ description: 'a browser process shim', process: {} },
 		{ description: 'a non-function getBuiltinModule', process: { getBuiltinModule: true } },
 		{ description: 'an unavailable builtin', process: { getBuiltinModule: function () {} } },
+		{ description: 'a throwing getBuiltinModule', process: { getBuiltinModule: function () { throw new Error('blocked'); } } },
 		{ description: 'a builtin without AsyncResource', process: { getBuiltinModule: function () { return {}; } } }
 	].forEach(function (environment) {
 		[false, true].forEach(function (commonJS) {
